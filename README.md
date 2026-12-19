@@ -24,6 +24,11 @@ Design points:
   whose difference would exceed 2^53.
 - Empty arrays stay empty; empty or whitespace-only stdin is treated
   as an empty array.
+- Defensive edges: a UTF-8 BOM is stripped before parsing, a
+  non-array top level yields `[]`, and records without a safe-integer
+  id are skipped — stdout always stays exactly one JSON array.
+- `entry.txt` is written atomically (temp file plus rename in the
+  same directory), so the gate never reads a partial file.
 - Input is gathered as Buffers and concatenated once, avoiding
   repeated string copying on large inputs.
 

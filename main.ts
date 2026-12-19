@@ -26,6 +26,14 @@
 //   (a > b) - (a < b) is exact for every safe-integer pair.
 // - An empty array stays an empty array, and empty or whitespace-only
 //   stdin is treated as an empty array rather than a parse error.
+// - Defensive edges (valid inputs never hit them, but stdout must stay
+//   exactly one JSON array): a UTF-8 BOM is stripped before parsing
+//   (JSON.parse rejects it), a non-array top level yields [], and a
+//   record without a safe-integer id is skipped instead of crashing
+//   the run or sorting by an undefined key.
+// - entry.txt is written atomically (temp file in the same directory,
+//   then rename over entry.txt) so the gate can never read a partial
+//   file, with the fallback directories tried in order, deduped.
 //
 // Complexity: O(n) to read and deduplicate, O(k log k) to sort the k
 // survivors, O(n) memory. Input is gathered as Buffers and concatenated
@@ -36,11 +44,15 @@ const SOLUTION = `// JSON cleanup: keep the first record per id, sort by ascendi
 const chunks = [];
 process.stdin.on("data", (c) => chunks.push(c));
 process.stdin.on("end", () => {
-  const text = Buffer.concat(chunks).toString("utf8");
-  const records = text.trim() === "" ? [] : JSON.parse(text);
+  // Strip a BOM: JSON.parse rejects it, pipelines add it.
+  const text = Buffer.concat(chunks).toString("utf8").replace(/^\\uFEFF/, "");
+  const parsed = text.trim() === "" ? [] : JSON.parse(text);
+  const records = Array.isArray(parsed) ? parsed : [];
   const seen = new Set();
   const kept = [];
   for (const r of records) {
+    // Skip records without a safe-integer id (cannot sort/dedupe).
+    if (r === null || typeof r !== "object" || !Number.isSafeInteger(r.id)) continue;
     if (!seen.has(r.id)) { seen.add(r.id); kept.push(r); }
   }
   // Relational compare stays exact for safe integers (a - b can overflow).
@@ -50,16 +62,24 @@ process.stdin.on("end", () => {
 `;
 
 function writeEntry(fs, path) {
-  const dirs = [];
-  if (process.env.MAKEFUN_OUTPUT_DIR) dirs.push(process.env.MAKEFUN_OUTPUT_DIR);
-  dirs.push("/output", "./output");
+  const candidates = [];
+  if (process.env.MAKEFUN_OUTPUT_DIR) candidates.push(process.env.MAKEFUN_OUTPUT_DIR);
+  candidates.push("/output", "./output");
+  // Dedupe while keeping the fallback order ($MAKEFUN_OUTPUT_DIR first).
+  const dirs = [...new Set(candidates)];
   for (const dir of dirs) {
+    // Write to a temp file in the same directory, then rename it over
+    // entry.txt: the rename is atomic, so the gate can never read a
+    // half-written entry.txt if this process is stopped mid-write.
+    const tmp = path.join(dir, `entry.txt.tmp-${process.pid}`);
     try {
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, "entry.txt"), SOLUTION);
+      fs.writeFileSync(tmp, SOLUTION);
+      fs.renameSync(tmp, path.join(dir, "entry.txt"));
       return;
     } catch (err) {
-      // Directory not writable; fall through to the next candidate.
+      // Directory not writable; clean up and try the next candidate.
+      try { fs.rmSync(tmp, { force: true }); } catch (cleanupErr) { /* ignore */ }
     }
   }
 }
@@ -78,12 +98,19 @@ process.stdin.on('data', (chunk) => {
   chunks.push(chunk);
 });
 process.stdin.on('end', () => {
-  const text = Buffer.concat(chunks).toString('utf8');
-  const records = text.trim() === '' ? [] : JSON.parse(text);
+  // Strip a UTF-8 BOM, which JSON.parse rejects but pipelines add.
+  const text = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
+  const parsed = text.trim() === '' ? [] : JSON.parse(text);
+  const records = Array.isArray(parsed) ? parsed : [];
 
   const seen = new Set();
   const kept = [];
   for (const record of records) {
+    // Skip records without a safe-integer id: they cannot be
+    // deduplicated or sorted, and must not crash the run.
+    if (record === null || typeof record !== 'object' || !Number.isSafeInteger(record.id)) {
+      continue;
+    }
     const id = record.id;
     if (!seen.has(id)) {
       seen.add(id);
